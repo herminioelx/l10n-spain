@@ -175,8 +175,8 @@ class SiiMixin(models.AbstractModel):
 
     def _filter_sii_unlink_not_possible(self):
         """Filter records that we do not allow to be deleted, all those
-        that are not in not_sent sii status."""
-        return self.filtered(lambda rec: rec.aeat_state != "not_sent")
+        that are not in not_sent sii status or False."""
+        return self.filtered(lambda rec: rec.aeat_state not in ["not_sent", False])
 
     @api.ondelete(at_uninstall=False)
     def _unlink_except_sii(self):
@@ -342,6 +342,9 @@ class SiiMixin(models.AbstractModel):
             if (
                 (gen_type != 3 or country_code == "ES")
                 and not partner.vat
+                and not (
+                    partner.aeat_identification_type and partner.aeat_identification
+                )
                 and not is_simplified_invoice
             ):
                 raise UserError(_("The partner has not a VAT configured."))
@@ -600,11 +603,16 @@ class SiiMixin(models.AbstractModel):
         """
         self.ensure_one()
         gen_type = self._get_sii_gen_type()
+        partner = self._aeat_get_partner()
         (
             country_code,
             identifier_type,
             identifier,
-        ) = self._aeat_get_partner()._parse_aeat_vat_info()
+        ) = partner._parse_aeat_vat_info()
+        # Take into account some vats construction like Greece
+        vat_country_code = (
+            partner._map_aeat_country_iso_code(partner.country_id) or country_code
+        )
         # Limpiar alfanum
         if identifier:
             identifier = "".join(e for e in identifier if e.isalnum()).upper()
@@ -627,14 +635,22 @@ class SiiMixin(models.AbstractModel):
                     "IDOtro": {
                         "CodigoPais": country_code,
                         "IDType": identifier_type,
-                        "ID": country_code + identifier
-                        if self._aeat_get_partner()._map_aeat_country_code(country_code)
+                        # The country prefix rebuilds a VAT number, whose
+                        # prefix _parse_aeat_vat_info() stripped. An AEAT
+                        # document (passport, residence certificate, other) is
+                        # returned as-is, so prepending the country would send
+                        # a made-up identifier.
+                        "ID": vat_country_code + identifier
+                        if identifier_type == "02"
+                        and self._aeat_get_partner()._map_aeat_country_code(
+                            vat_country_code
+                        )
                         in self._aeat_get_partner()._get_aeat_europe_codes()
                         else identifier,
                     },
                 }
         elif gen_type == 2:
-            return {"IDOtro": {"IDType": "02", "ID": country_code + identifier}}
+            return {"IDOtro": {"IDType": "02", "ID": vat_country_code + identifier}}
         elif gen_type == 3 and identifier_type:
             # Si usamos identificador tipo 02 en exportaciones, el envío falla con:
             #   {'CodigoErrorRegistro': 1104,

@@ -296,6 +296,17 @@ class CommonTest(CommonTestBase):
                 namespaces={"fe": self.fe},
             ),
         )
+        total_taxes_withheld = generated_facturae.xpath(
+            "/fe:Facturae/Invoices/Invoice/InvoiceTotals/TotalTaxesWithheld",
+            namespaces={"fe": self.fe},
+        )[0].text
+        self.assertFalse(total_taxes_withheld.startswith("-"))
+        self.assertEqual(float(total_taxes_withheld), 0.0)
+        total_tax_outputs = generated_facturae.xpath(
+            "/fe:Facturae/Invoices/Invoice/InvoiceTotals/TotalTaxOutputs",
+            namespaces={"fe": self.fe},
+        )[0].text
+        self.assertFalse(total_tax_outputs.startswith("-"))
 
     def test_facturae_with_attachments(self):
         self._activate_certificate(self.certificate_password)
@@ -340,6 +351,11 @@ class CommonTest(CommonTestBase):
                 ]
             }
         )
+        # Ensure attachments data is correctly decoded on base64
+        attachments = self.move._get_facturae_move_attachments()
+        for attachment in attachments:
+            self.assertFalse(isinstance(attachment["data"], bytes))
+            self.assertTrue(isinstance(attachment["data"], str))
         generated_facturae = self._create_facturae_file(self.move, force=True)
         self.assertTrue(
             generated_facturae.xpath(

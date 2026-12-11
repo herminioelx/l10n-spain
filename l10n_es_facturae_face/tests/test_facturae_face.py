@@ -2,6 +2,7 @@
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl.html).
 
 import logging
+import os
 from datetime import datetime, timedelta
 from unittest import mock
 
@@ -46,6 +47,10 @@ class EDIBackendTestCase(
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cls.env["ir.config_parameter"].sudo().set_param(
+            "facturae.face.ws",
+            os.path.join(os.path.dirname(__file__), "wsdl", "facturasspp2.wsdl"),
+        )
         cls.env = cls.env(context=dict(cls.env.context, tracking_disable=True))
 
         self = cls
@@ -230,7 +235,7 @@ class EDIBackendTestCase(
         self._activate_certificate(self.certificate_password)
         self.assertFalse(self.move.exchange_record_ids)
         self.move.with_context(
-            force_edi_send=True, test_queue_job_no_delay=True
+            force_edi_send=True, queue_job__no_delay=True
         ).action_post()
         self.move.invalidate_recordset()
         self.assertTrue(self.move.exchange_record_ids)
@@ -309,7 +314,7 @@ class EDIBackendTestCase(
             mock_client.return_value = DemoService(response_ok)
 
             self.move.with_context(
-                force_edi_send=True, test_queue_job_no_delay=True
+                force_edi_send=True, queue_job__no_delay=True
             ).action_post()
             self.move.name = "2999/99998"
             mock_client.assert_not_called()
@@ -346,7 +351,7 @@ class EDIBackendTestCase(
             mock_client.return_value = DemoService(response_ok)
 
             self.move.with_context(
-                force_edi_send=True, test_queue_job_no_delay=True
+                force_edi_send=True, queue_job__no_delay=True
             ).action_post()
             self.move.name = "2999/99998"
             mock_client.assert_not_called()
@@ -458,7 +463,7 @@ class EDIBackendTestCase(
         with mock.patch("zeep.client.ServiceProxy") as mock_client:
             mock_client.return_value = DemoService(response_ok)
             self.move.with_context(
-                force_edi_send=True, test_queue_job_no_delay=True
+                force_edi_send=True, queue_job__no_delay=True
             ).action_post()
             self.move.name = "2999/99998"
             mock_client.assert_not_called()

@@ -22,6 +22,13 @@ VERIFACTU_VERSION = 1.0
 VERIFACTU_DATE_FORMAT = "%d-%m-%Y"
 VERIFACTU_MACRODATA_LIMIT = 100000000.0
 
+VERIFACTU_EXTRA_AEAT_STATES = [
+    ("incorrect", "Incorrect"),
+    ("cancel", "Cancelled in VERI*FACTU"),
+    ("cancel_w_errors", "Cancelled in VERI*FACTU with Errors"),
+    ("cancel_incorrect", "Incorrect cancellation in VERI*FACTU"),
+]
+
 
 class VerifactuMixin(models.AbstractModel):
     _name = "verifactu.mixin"
@@ -115,24 +122,35 @@ class VerifactuMixin(models.AbstractModel):
         readonly=True,
         copy=False,
     )
+    aeat_state = fields.Selection(
+        selection_add=VERIFACTU_EXTRA_AEAT_STATES,
+        compute="_compute_aeat_state",
+        store=True,
+        copy=False,
+    )
+    verifactu_cancel_reason = fields.Char(
+        string="VERI*FACTU cancel reason",
+        help="Optional internal reason to cancel this invoice"
+        "in VERI*FACTU. This reason is not sent to VERI*FACTU",
+    )
 
-    @api.model
-    def _get_verifactu_reference_models(self):
-        """This method is used to define the models that can be used as
-        previous documents in the VERI*FACTU mixin.
-        """
-        return ["account.move"]
+    @api.depends("last_verifactu_response_line_id.send_state")
+    def _compute_aeat_state(self):
+        for document in self:
+            if document.verifactu_enabled and document.last_verifactu_response_line_id:
+                document.aeat_state = (
+                    document.last_verifactu_response_line_id.send_state
+                )
 
     def _compute_verifactu_enabled(self):
         raise NotImplementedError
 
     def _compute_verifactu_macrodata(self):
         for document in self:
+            amount_total = document._get_verifactu_taxes_and_total()[2]
             document.verifactu_macrodata = (
                 float_compare(
-                    abs(document._get_verifactu_amount_total()),
-                    VERIFACTU_MACRODATA_LIMIT,
-                    precision_digits=2,
+                    abs(amount_total), VERIFACTU_MACRODATA_LIMIT, precision_digits=2
                 )
                 >= 0
             )
@@ -213,12 +231,15 @@ class VerifactuMixin(models.AbstractModel):
             agency = self.env.ref("l10n_es_aeat.aeat_tax_agency_spain")
         return agency._connect_params_verifactu(self.company_id)
 
-    def _get_verifactu_invoice_dict(self):
+    def _get_verifactu_invoice_dict(self, cancel=False):
         self.ensure_one()
         inv_dict = {}
         mapping_key = self._get_mapping_key()
         if mapping_key in ["out_invoice", "out_refund"]:
-            inv_dict = self._get_verifactu_invoice_dict_out()
+            if cancel:
+                inv_dict = self._get_verifactu_cancel_invoice_dict_out()
+            else:
+                inv_dict = self._get_verifactu_invoice_dict_out()
         else:
             raise NotImplementedError
         round_by_keys(
@@ -279,7 +300,7 @@ class VerifactuMixin(models.AbstractModel):
         datetimeobject = fields.Date.to_date(date)
         return datetimeobject.strftime(VERIFACTU_DATE_FORMAT)
 
-    def _get_verifactu_hash_string(self):
+    def _get_verifactu_hash_string(self, cancel=False):
         raise NotImplementedError
 
     def _get_verifactu_chaining(self):
@@ -290,6 +311,7 @@ class VerifactuMixin(models.AbstractModel):
         self.ensure_one()
         chaining = self._get_verifactu_chaining()
         chaining.flush_recordset(["last_verifactu_invoice_entry_id"])
+        cancel = entry_type and entry_type == "cancel"
         try:
             with self.env.cr.savepoint():
                 self.env.cr.execute(
@@ -303,7 +325,7 @@ class VerifactuMixin(models.AbstractModel):
                     "verifactu_chaining_id": chaining.id,
                     "model": self._name,
                     "document_id": self.id,
-                    "document_name": self.name,
+                    "document_name": self._get_document_serial_number(),
                     "previous_invoice_entry_id": previous_invoice_entry_id,
                     "company_id": self.company_id.id,
                     "document_hash": "",
@@ -312,14 +334,14 @@ class VerifactuMixin(models.AbstractModel):
                     invoice_vals["entry_type"] = entry_type
                 invoice_entry = self.env["verifactu.invoice.entry"].create(invoice_vals)
                 self.last_verifactu_invoice_entry_id = invoice_entry
-                verifactu_hash_values = self._get_verifactu_hash_string()
+                verifactu_hash_values = self._get_verifactu_hash_string(cancel=cancel)
                 self.verifactu_hash_string = verifactu_hash_values
                 hash_string = sha256(verifactu_hash_values.encode("utf-8"))
                 self.verifactu_hash = hash_string.hexdigest().upper()
                 # Generate JSON data for AEAT
                 aeat_json_data = ""
                 try:
-                    inv_dict = self._get_verifactu_invoice_dict()
+                    inv_dict = self._get_verifactu_invoice_dict(cancel=cancel)
                     aeat_json_data = json.dumps(inv_dict, indent=4)
                 except Exception:
                     # If JSON generation fails, store empty string
@@ -374,9 +396,11 @@ class VerifactuMixin(models.AbstractModel):
             )
         if not self.company_id.tax_agency_id:
             suffixes.append(_("- Your company does not have a tax agency configured."))
-        if (
-            self.company_id.tax_agency_id.get_external_id
-            in self._get_verifactu_accepted_tax_agencies()
+        elif (
+            self.company_id.tax_agency_id.get_external_id().get(
+                self.company_id.tax_agency_id.id
+            )
+            not in self._get_verifactu_accepted_tax_agencies()
         ):
             suffixes.append(_("- Your company's tax agency is not supported."))
         if not self.company_id.verifactu_developer_id:
@@ -386,7 +410,7 @@ class VerifactuMixin(models.AbstractModel):
         if not self.company_id.country_code or self.company_id.country_code != "ES":
             suffixes.append(_("Your company is not registered in Spain."))
         if suffixes:
-            raise UserError((prefix + "\n".join(suffixes)) % self[self._rec_name])
+            raise UserError(prefix % self[self._rec_name] + "\n" + "\n".join(suffixes))
 
     @api.model
     def _get_verifactu_map(self, date):
@@ -447,3 +471,6 @@ class VerifactuMixin(models.AbstractModel):
                     "value of the parameter."
                 )
             ) from e
+
+    def cancel_verifactu(self):
+        raise NotImplementedError

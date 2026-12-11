@@ -162,7 +162,7 @@ class AccountMove(models.Model):
             .isoformat(timespec="seconds")
         )
 
-    def _get_verifactu_hash_string(self):
+    def _get_verifactu_hash_string(self, cancel=False):
         """Gets the VERI*FACTU hash string"""
         if (
             not self.verifactu_enabled
@@ -179,27 +179,33 @@ class AccountMove(models.Model):
         amount_total = round(amount_total, 2)
         previous_hash = self._get_verifactu_previous_hash()
         registration_date = self._get_verifactu_registration_date()
-        verifactu_hash_string = (
-            f"IDEmisorFactura={issuer}&"
-            f"NumSerieFactura={serial_number}&"
-            f"FechaExpedicionFactura={expedition_date}&"
-            f"TipoFactura={document_type}&"
-            f"CuotaTotal={amount_tax}&"
-            f"ImporteTotal={amount_total}&"
-            f"Huella={previous_hash}&"
-            f"FechaHoraHusoGenRegistro={registration_date}"
-        )
+        if not cancel:
+            verifactu_hash_string = (
+                f"IDEmisorFactura={issuer}&"
+                f"NumSerieFactura={serial_number}&"
+                f"FechaExpedicionFactura={expedition_date}&"
+                f"TipoFactura={document_type}&"
+                f"CuotaTotal={amount_tax}&"
+                f"ImporteTotal={amount_total}&"
+                f"Huella={previous_hash}&"
+                f"FechaHoraHusoGenRegistro={registration_date}"
+            )
+        else:
+            verifactu_hash_string = (
+                f"IDEmisorFacturaAnulada={issuer}&"
+                f"NumSerieFacturaAnulada={serial_number}&"
+                f"FechaExpedicionFacturaAnulada={expedition_date}&"
+                f"Huella={previous_hash}&"
+                f"FechaHoraHusoGenRegistro={registration_date}"
+            )
         return verifactu_hash_string
 
     def _get_verifactu_chaining(self):
         return self.company_id.verifactu_chaining_id
 
-    def _get_verifactu_invoice_dict_out(self, cancel=False):
+    def _get_verifactu_invoice_dict_out(self):
         """Build dict with data to send to AEAT WS for document types:
         out_invoice and out_refund.
-
-        :param cancel: It indicates if the dictionary is for sending a
-          cancellation of the document.
         :return: documents (dict) : Dict XML with data for this document.
         """
         self.ensure_one()
@@ -261,13 +267,48 @@ class AccountMove(models.Model):
                 "Huella": self.verifactu_hash,
             }
         )
-        if self.aeat_state == "sent_w_errors":
+        if self.verifactu_macrodata:
+            inv_dict["Macrodato"] = "S"
+        if self.aeat_state in ("sent_w_errors", "incorrect"):
             # en caso de subsanación, debe generar un nuevo hash en la factura
             inv_dict["Subsanacion"] = "S"
-            if self.last_verifactu_response_line_id.send_state == "incorrect":
-                inv_dict["RechazoPrevio"] = "S"
+        if self.aeat_state == "incorrect":
+            inv_dict["RechazoPrevio"] = "X"
         registroAlta.setdefault("RegistroAlta", inv_dict)
         return registroAlta
+
+    def _get_verifactu_cancel_invoice_dict_out(self):
+        """Build cancel dict with data to send to AEAT WS for document types:
+        out_invoice and out_refund.
+        :return: documents (dict) : Dict XML with data for this document.
+        """
+        self.ensure_one()
+        document_date = self._get_verifactu_date(self._get_document_date())
+        company = self.company_id
+        serial_number = self._get_document_serial_number()
+        company_vat = company.partner_id._parse_aeat_vat_info()[2]
+        registroAnulacion = {}
+        inv_dict = {
+            "IDVersion": self._get_verifactu_version(),
+            "IDFactura": {
+                "IDEmisorFacturaAnulada": company_vat,
+                "NumSerieFacturaAnulada": serial_number,
+                "FechaExpedicionFacturaAnulada": document_date,
+            },
+        }
+        if self.aeat_state == "cancel_incorrect":
+            inv_dict["RechazoPrevio"] = "S"
+        inv_dict.update(
+            {
+                "Encadenamiento": self._get_verifactu_chaining_invoice_dict(),
+                "SistemaInformatico": self._get_verifactu_developer_dict(),
+                "FechaHoraHusoGenRegistro": self._get_verifactu_registration_date(),
+                "TipoHuella": "01",  # SHA-256
+                "Huella": self.verifactu_hash,
+            }
+        )
+        registroAnulacion.setdefault("RegistroAnulacion", inv_dict)
+        return registroAnulacion
 
     def _get_verifactu_chaining_invoice_dict(self):
         if self.last_verifactu_invoice_entry_id:
@@ -285,7 +326,7 @@ class AccountMove(models.Model):
                 }
         return {"PrimerRegistro": "S"}
 
-    def _get_verifactu_tax_dict(self, tax_line, tax_lines):
+    def _get_verifactu_tax_dict(self, tax_line, tax_lines, operation_type):
         """Get the VERI*FACTU tax dictionary for the passed tax line.
 
         :param self: Single invoice record.
@@ -294,6 +335,11 @@ class AccountMove(models.Model):
             (like REQ).
         :return: A dictionary with the corresponding VERI*FACTU tax values.
         """
+        if operation_type in ("N1", "N2", "exempt"):
+            tax_dict = {
+                "BaseImponibleOimporteNoSujeto": tax_line["base"],
+            }
+            return tax_dict
         tax = tax_line["tax"]
         tax_base_amount = tax_line["base"]
         if tax.amount_type == "group":
@@ -311,19 +357,6 @@ class AccountMove(models.Model):
         if req_tax:
             tax_dict["TipoRecargoEquivalencia"] = req_tax.amount
             tax_dict["CuotaRecargoEquivalencia"] = tax_lines[req_tax]["amount"]
-        return tax_dict
-
-    def _get_verifactu_tax_dict_ns(self, tax_line):
-        """Get the VERI*FACTU tax dictionary for the passed tax line.
-
-        :param self: Single invoice record.
-        :param tax_line: Tax line that is being analyzed.
-        :return: A dictionary with the corresponding VERI*FACTU tax values.
-        """
-        tax_base_amount = tax_line["base"]
-        tax_dict = {
-            "BaseImponibleOimporteNoSujeto": tax_base_amount,
-        }
         return tax_dict
 
     def _get_verifactu_tax_req(self, tax):
@@ -355,6 +388,12 @@ class AccountMove(models.Model):
         taxes_N1 = self._get_verifactu_taxes_map(["N1"], document_date)
         taxes_N2 = self._get_verifactu_taxes_map(["N2"], document_date)
         taxes_RE = self._get_verifactu_taxes_map(["RE"], document_date)
+        taxes_E1 = self._get_verifactu_taxes_map(["E1"], document_date)
+        taxes_E2 = self._get_verifactu_taxes_map(["E2"], document_date)
+        taxes_E3 = self._get_verifactu_taxes_map(["E3"], document_date)
+        taxes_E4 = self._get_verifactu_taxes_map(["E4"], document_date)
+        taxes_E5 = self._get_verifactu_taxes_map(["E5"], document_date)
+        taxes_E6 = self._get_verifactu_taxes_map(["E6"], document_date)
         taxes_not_in_total = self._get_verifactu_taxes_map(
             ["TaxNotIncludedInTotal"], document_date
         )
@@ -365,26 +404,44 @@ class AccountMove(models.Model):
         breakdown_taxes = taxes_S1 + taxes_S2 + taxes_N1 + taxes_N2
         not_in_amount_total = 0.0
         not_in_taxes = 0.0
+        exempt_taxes = taxes_E1 + taxes_E2 + taxes_E3 + taxes_E4 + taxes_E5 + taxes_E6
         for tax_line in tax_lines.values():
             tax = tax_line["tax"]
             if tax in taxes_not_in_total:
                 not_in_amount_total += tax_line["amount"]
             elif tax in base_not_in_total:
                 not_in_amount_total += tax_line["base"]
-            if tax in breakdown_taxes:
-                operation_type = self._get_verifactu_operation_type(
-                    tax_line, taxes_S1, taxes_S2, taxes_N1, taxes_N2
-                )
+            if tax in breakdown_taxes or tax in exempt_taxes:
                 tax_dict = {
                     "Impuesto": self.verifactu_tax_key,
                     "ClaveRegimen": self.verifactu_registration_key_code,
-                    "CalificacionOperacion": operation_type,
                 }
-                if operation_type not in ("N1", "N2"):
-                    new_tax_dict = self._get_verifactu_tax_dict(tax_line, tax_lines)
-                    tax_dict.update(new_tax_dict)
+                operation_type = self._get_verifactu_operation_type(
+                    tax_line, taxes_S1, taxes_S2, taxes_N1, taxes_N2
+                )
+                if operation_type != "exempt":
+                    tax_dict.update(
+                        {
+                            "CalificacionOperacion": operation_type,
+                        }
+                    )
                 else:
-                    tax_dict.update(self._get_verifactu_tax_dict_ns(tax_line))
+                    tax_dict.update(
+                        {
+                            "OperacionExenta": self._get_verifactu_exempt_cause(
+                                tax_line,
+                                taxes_E1,
+                                taxes_E2,
+                                taxes_E3,
+                                taxes_E4,
+                                taxes_E5,
+                            )
+                        }
+                    )
+                new_tax_dict = self._get_verifactu_tax_dict(
+                    tax_line, tax_lines, operation_type
+                )
+                tax_dict.update(new_tax_dict)
                 taxes_dict["DetalleDesglose"].append(tax_dict)
             elif tax in excluded_taxes:
                 not_in_taxes += tax_line["amount"]
@@ -416,7 +473,31 @@ class AccountMove(models.Model):
             return "N1"
         elif tax in taxes_N2:
             return "N2"
-        return "S1"
+        return "exempt"
+
+    def _get_verifactu_exempt_cause(
+        self, tax_line, taxes_E1, taxes_E2, taxes_E3, taxes_E4, taxes_E5
+    ):
+        """
+        E1	Exenta por el artículo 20
+        E2	Exenta por el artículo 21
+        E3	Exenta por el artículo 22
+        E4	Exenta por los artículos 23 y 24
+        E5	Exenta por el artículo 25
+        E6	Exenta por otros
+        """
+        tax = tax_line["tax"]
+        if tax in taxes_E1:
+            return "E1"
+        elif tax in taxes_E2:
+            return "E2"
+        elif tax in taxes_E3:
+            return "E3"
+        elif tax in taxes_E4:
+            return "E4"
+        elif tax in taxes_E5:
+            return "E5"
+        return "E6"
 
     def _get_verifactu_receiver_dict(self):
         self.ensure_one()
@@ -461,7 +542,7 @@ class AccountMove(models.Model):
 
     def _post(self, soft=True):
         res = super()._post(soft=soft)
-        for record in self.sorted(lambda inv: inv.name):
+        for record in self.sorted(lambda inv: inv.name or ""):
             if record.verifactu_enabled and record.aeat_state == "not_sent":
                 record._check_verifactu_configuration()
                 record.verifactu_registration_date = datetime.now()
@@ -504,16 +585,39 @@ class AccountMove(models.Model):
     def _check_all_taxes_mapped(self):
         if not (tax_lines := self._get_aeat_tax_info()):
             return False
-        verifactu_map = self._get_verifactu_map(self._get_document_date())
-        tax_templates = verifactu_map.map_lines.taxes
-        mapped_taxes = self.company_id.get_taxes_from_templates(tax_templates)
+        date = self._get_document_date()
+        verifactu_map = self._get_verifactu_map(date)
+        codes = verifactu_map.map_lines.mapped("code")
+        mapped_taxes = self._get_verifactu_taxes_map(codes, date)
         for tax_line in tax_lines.values():
             if tax_line["tax"] not in mapped_taxes:
                 return False
         return True
 
     def cancel_verifactu(self):
-        raise NotImplementedError
+        self.ensure_one()
+        if (
+            self.aeat_state
+            in (
+                "sent_w_errors",
+                "sent",
+                "cancel_incorrect",
+                "cancel_w_errors",
+            )
+            and self.last_verifactu_invoice_entry_id
+            and not self.last_verifactu_invoice_entry_id.send_state == "not_sent"
+        ):
+            if self.state != "cancel":
+                action = self.env["ir.actions.act_window"]._for_xml_id(
+                    "l10n_es_verifactu_oca.verifactu_cancel_invoice_wizard_action"
+                )
+                action["context"] = {
+                    "default_invoice_id": self.id,
+                }
+                return action
+            entry_type = "cancel"
+            self.verifactu_registration_date = datetime.now()
+            self._generate_verifactu_chaining(entry_type=entry_type)
 
     def write(self, vals):
         for invoice in self.filtered(
@@ -532,7 +636,7 @@ class AccountMove(models.Model):
         invoices_sent = self.filtered(
             lambda inv: inv.verifactu_enabled and inv.aeat_state != "not_sent"
         )
-        if invoices_sent:
+        if invoices_sent and not self.env.context.get("verifactu_cancel"):
             raise UserError(_("You can not cancel invoices sent to VERI*FACTU."))
         return super().button_cancel()
 
@@ -547,9 +651,12 @@ class AccountMove(models.Model):
     def resend_verifactu(self):
         for rec in self:
             if (
-                rec.aeat_state == "sent_w_errors"
+                rec.aeat_state in ("sent_w_errors", "incorrect")
                 and rec.last_verifactu_invoice_entry_id
                 and not rec.last_verifactu_invoice_entry_id.send_state == "not_sent"
             ):
+                entry_type = (
+                    "modify" if rec.aeat_state == "sent_w_errors" else "register"
+                )
                 rec.verifactu_registration_date = datetime.now()
-                rec._generate_verifactu_chaining(entry_type="modify")
+                rec._generate_verifactu_chaining(entry_type=entry_type)

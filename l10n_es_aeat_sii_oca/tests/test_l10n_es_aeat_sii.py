@@ -330,6 +330,15 @@ class TestL10nEsAeatSii(TestL10nEsAeatSiiBase):
                 [(100, ["p_iva21_sp_in"])],
                 {"ref": "sup0008", "sii_account_registration_date": "2020-10-01"},
             ),
+            # In invoice with REAGP (SFRSA) compensation
+            (
+                "in_invoice",
+                [(100, ["p_iva12_agr"])],
+                {
+                    "ref": "sup0009",
+                    "sii_account_registration_date": "2020-10-01",
+                },
+            ),
         ]
         for inv_type, lines, extra_vals in mapping:
             self._create_and_test_invoice_sii_dict(inv_type, lines, extra_vals)
@@ -457,6 +466,29 @@ class TestL10nEsAeatSii(TestL10nEsAeatSiiBase):
         with self.assertRaises(exceptions.UserError):
             invoice._aeat_check_exceptions()
 
+    def test_sii_identifier_eu_passport_not_prefixed(self):
+        """An AEAT document must not get the country code prepended.
+
+        The prefix rebuilds a VAT number, whose country prefix
+        _parse_aeat_vat_info() strips. An AEAT identification is returned
+        as-is, so prepending the country sends a made-up identifier: an EU
+        customer's passport "12AB345" was reported as "FR12AB345".
+        """
+        partner = self.env["res.partner"].create(
+            {
+                "name": "EU partner with passport",
+                "country_id": self.env.ref("base.fr").id,
+                "vat": False,
+                "aeat_identification_type": "03",
+                "aeat_identification": "12AB345",
+            }
+        )
+        invoice = self._create_invoice_for_sii("out_invoice")
+        invoice.partner_id = partner
+        invoice.fiscal_position_id = False
+        self.assertEqual(invoice._get_sii_gen_type(), 1)
+        self.assertEqual(invoice._get_sii_identifier()["IDOtro"]["ID"], "12AB345")
+
     def test_aeat_check_exceptions_case_supplier_on_post(self):
         """Check sii exceptions when posting supplier bills"""
         supplier = self.supplier.copy()
@@ -531,3 +563,17 @@ class TestL10nEsAeatSii(TestL10nEsAeatSiiBase):
         self.assertEqual(reversal.sii_refund_type, "I")
         self.assertTrue(reversal.sii_refund_type_required)
         self.assertFalse(reversal.supplier_invoice_number_refund_required)
+
+    def test_start_date(self):
+        self.company.sii_start_date = "2018-01-01"
+        invoice1 = self._create_invoice_for_sii("out_invoice")
+        invoice1.invoice_date = "2019-01-01"
+        self.assertTrue(invoice1.sii_enabled)
+        self.assertTrue(invoice1.filtered_domain([("sii_enabled", "=", True)]))
+        invoice2 = self._create_invoice_for_sii("out_invoice")
+        invoice2.invoice_date = "2017-01-01"
+        self.assertFalse(invoice2.sii_enabled)
+        self.assertTrue(invoice2.filtered_domain([("sii_enabled", "=", False)]))
+        self.company.sii_start_date = False
+        self.assertTrue(invoice2.sii_enabled)
+        self.assertTrue(invoice2.filtered_domain([("sii_enabled", "=", True)]))
